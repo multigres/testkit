@@ -219,6 +219,22 @@ func (c *C) TryQuiescent(quiet, timeout time.Duration) error {
 	return c.Suite.TryQuiescent(c.TB, c.NS, quiet, timeout)
 }
 
+// WatchOverPasses watches the object at key in this case's namespace across
+// passes completed reconciles by controller. See Suite.WatchOverPasses.
+func (c *C) WatchOverPasses(
+	list client.ObjectList,
+	name string,
+	controller string,
+	passes int,
+	timeout time.Duration,
+	check func(client.Object),
+) (writes, completed int) {
+	c.Helper()
+	c.requireNS("WatchOverPasses")
+	return c.Suite.WatchOverPasses(c.TB, list, client.ObjectKey{Namespace: c.NS, Name: name},
+		controller, passes, timeout, check)
+}
+
 // Watch opens an event stream over this case's namespace.
 func (c *C) Watch(kinds ...client.ObjectList) *Stream {
 	c.Helper()
