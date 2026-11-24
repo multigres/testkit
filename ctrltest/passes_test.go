@@ -140,3 +140,60 @@ func TestWatchOverPassesCountsOnlyPassesAfterItOpens(t *testing.T) {
 	c.EqDiff([]string{"11", "12", "13", "14", "15", "16", "17", "18", "19", "20"}, ticks,
 		"the writes of the counted passes")
 }
+
+// TestWritesOverPassesCountsTheWritesOfItsPasses drives a controller that
+// writes a no-op patch on every other pass, and with each pass a second
+// controller, not one the window waits on, that writes late. A write made
+// before the window opens must not be counted, and every write made while it
+// is open must be, although none moves a resourceVersion: the window ends once
+// no pass in the namespace is in flight, not when the listed controllers have
+// completed theirs.
+func TestWritesOverPassesCountsTheWritesOfItsPasses(t *testing.T) {
+	c := assert.NewAborting(t)
+
+	ns := shared.Namespace(t)
+	cm := createProbeConfigMap(t, ns, "writes-over-passes")
+	key := client.ObjectKeyFromObject(cm)
+	noop := func(ctx context.Context, w client.Client) error {
+		return w.Patch(ctx, cm.DeepCopy(), client.RawPatch(types.MergePatchType, []byte(`{}`)))
+	}
+	probe := shared.Ops.For("writes-probe", shared.Client)
+	late := shared.Ops.For("writes-late", shared.Client)
+	c.NoError(noop(t.Context(), probe), "write before the window")
+
+	pass := 0
+	probePass := shared.Reconciles.Wrap("writes-probe", &stubReconciler{
+		fn: func(ctx context.Context, _ reconcile.Request) (reconcile.Result, error) {
+			pass++
+			if pass%2 == 0 {
+				return reconcile.Result{}, nil
+			}
+			return reconcile.Result{}, noop(ctx, probe)
+		},
+	})
+	latePass := shared.Reconciles.Wrap("writes-late", &stubReconciler{
+		fn: func(ctx context.Context, _ reconcile.Request) (reconcile.Result, error) {
+			time.Sleep(300 * time.Millisecond)
+			return reconcile.Result{}, noop(ctx, late)
+		},
+	})
+	run := func(r reconcile.Reconciler) {
+		if _, err := r.Reconcile(
+			context.Background(), reconcile.Request{NamespacedName: key},
+		); err != nil {
+			t.Errorf("pass: %v", err)
+		}
+	}
+
+	ops := shared.WritesOverPasses(t, ns, []string{"writes-probe"}, 6, 30*time.Second,
+		func(int) {
+			go run(latePass)
+			go run(probePass)
+		})
+	writers := map[string]int{}
+	for _, op := range ops {
+		writers[op.Controller]++
+	}
+	c.EqDiff(map[string]int{"writes-probe": 3, "writes-late": 6}, writers,
+		"writes of the six rounds")
+}

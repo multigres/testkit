@@ -138,3 +138,67 @@ func resourceVersionOf(t TB, rv string) uint64 {
 	}
 	return n
 }
+
+// WritesOverPasses measures what controllers write when they reconcile state
+// that has already converged. It opens a window, then rounds times calls
+// trigger and waits until every controller in controllers has completed a pass
+// of a request in ns that started after the call. It then waits for a moment
+// when no reconcile in ns is in flight, so every counted pass has returned, and
+// returns every write attempted in ns while the window was open, by any
+// controller, rejected ones included.
+//
+// A converged controller that is not requeueing runs no pass at all, so an
+// idle window proves nothing; trigger is what makes passes happen, typically by
+// touching an annotation on the objects the controllers reconcile through a
+// client the recorder does not wrap. Writes are attempts rather than accepted
+// writes because an apply that changes nothing is accepted and moves no
+// resourceVersion, which is exactly the write this measures.
+func (s *Suite) WritesOverPasses(
+	t TB,
+	ns string,
+	controllers []string,
+	rounds int,
+	timeout time.Duration,
+	trigger func(round int),
+) []Op {
+	t.Helper()
+	writes := s.Ops.attemptCursor(ns)
+	deadline := time.Now().Add(timeout)
+	completedSince := func(controller string, since time.Time) bool {
+		for _, r := range s.Reconciles.InNamespace(ns) {
+			if r.Controller == controller && !r.Gated && r.Start.After(since) && !r.End.IsZero() {
+				return true
+			}
+		}
+		return false
+	}
+	for round := range rounds {
+		since := time.Now()
+		trigger(round)
+		for _, controller := range controllers {
+			for !completedSince(controller, since) {
+				if time.Now().After(deadline) {
+					t.Fatalf("round %d: no pass of %s in %s completed within %s",
+						round, controller, ns, timeout)
+					return nil
+				}
+				time.Sleep(reconcilePollInterval)
+			}
+		}
+	}
+	for s.Reconciles.InFlight(ns) > 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("reconciles in %s still in flight after %s", ns, timeout)
+			return nil
+		}
+		time.Sleep(reconcilePollInterval)
+	}
+	var ops []Op
+	for {
+		op, ok := writes.take()
+		if !ok {
+			return ops
+		}
+		ops = append(ops, op)
+	}
+}

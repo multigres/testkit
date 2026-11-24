@@ -176,6 +176,10 @@ type Interceptor struct {
 	mu  sync.Mutex
 	seq map[string]int
 	log []Reconcile
+	// running counts the admitted passes per namespace that have not yet
+	// returned. The log holds a pass only once it ends, so it cannot say
+	// whether one is still running.
+	running map[string]int
 }
 
 type gatedKey struct {
@@ -193,6 +197,7 @@ func NewInterceptor(ops *Recorder, clamp time.Duration) *Interceptor {
 		paused:    map[string]struct{}{},
 		gatedOnce: map[gatedKey]struct{}{},
 		seq:       map[string]int{},
+		running:   map[string]int{},
 	}
 	if ops != nil {
 		ops.il = i
@@ -381,6 +386,8 @@ func (in *intercepted) Reconcile(
 		}
 	}
 
+	in.ic.begin(req.Namespace)
+	defer in.ic.end(req.Namespace)
 	rec := Reconcile{
 		Controller: in.controller,
 		Request:    req,
@@ -401,6 +408,26 @@ func (in *intercepted) Reconcile(
 	in.ic.append(rec)
 
 	return res, err
+}
+
+func (i *Interceptor) begin(ns string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.running[ns]++
+}
+
+func (i *Interceptor) end(ns string) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.running[ns]--
+}
+
+// InFlight returns how many admitted passes against ns have not yet returned.
+// A gated request is never admitted, so it is never in flight.
+func (i *Interceptor) InFlight(ns string) int {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.running[ns]
 }
 
 func (i *Interceptor) opLogLen() int {

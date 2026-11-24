@@ -235,6 +235,18 @@ func (c *C) WatchOverPasses(
 		controller, passes, timeout, check)
 }
 
+// WritesOverPasses is Suite.WritesOverPasses on this case's namespace.
+func (c *C) WritesOverPasses(
+	controllers []string,
+	rounds int,
+	timeout time.Duration,
+	trigger func(round int),
+) []Op {
+	c.Helper()
+	c.requireNS("WritesOverPasses")
+	return c.Suite.WritesOverPasses(c.TB, c.NS, controllers, rounds, timeout, trigger)
+}
+
 // Watch opens an event stream over this case's namespace.
 func (c *C) Watch(kinds ...client.ObjectList) *Stream {
 	c.Helper()
