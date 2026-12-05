@@ -54,6 +54,9 @@ import (
 // invisible to it, and an owner reference naming a kind the scheme or
 // RESTMapper does not know is treated as live rather than deleted on a guess.
 //
+// With Options.SimManualPodsAndClaims (DataPlaneSimOptions.ManualPodsAndClaims)
+// the pod status and claim binding above are left to the test.
+//
 // With both options off, Deployment and StatefulSet status is synthetic and
 // does not follow pod faults, and nothing is garbage collected: envtest runs
 // none of these controllers, so without the sim the pods behind a workload do
@@ -86,6 +89,18 @@ type DataPlaneSimOptions struct {
 	// GarbageCollection makes the simulator act as Kubernetes' garbage
 	// collector over WatchedKinds.
 	GarbageCollection bool
+
+	// ManualPodsAndClaims leaves pod status and claim binding to the test:
+	// the simulator writes no pod status and binds no claim. It is for a
+	// consumer whose tests act as the scheduler, kubelet and provisioner
+	// themselves, one pod and one claim at a time, so that a test can hold a
+	// pod unscheduled or not ready, or a claim unbound, for as long as its
+	// scenario needs. Without it every sweep would report such a pod Running
+	// and Ready and bind such a claim, and the state the test arranged would
+	// last at most one interval. Garbage collection, the workload controllers
+	// and Deployment and StatefulSet status still run. A PodFault has nothing
+	// to act on and is ignored.
+	ManualPodsAndClaims bool
 
 	// WatchedKinds is every kind garbage collection lists to find dependents.
 	// A dependent of a kind missing here is invisible to it. Ignored unless
@@ -158,7 +173,9 @@ func (s *DataPlaneSim) sweep(ctx context.Context) {
 		s.tickDeploymentPods(ctx)
 		s.tickStatefulSetPods(ctx)
 	}
-	s.tickPods(ctx)
+	if !s.opts.ManualPodsAndClaims {
+		s.tickPods(ctx)
+	}
 	if s.opts.Workloads {
 		s.tickDeploymentStatus(ctx)
 		s.tickStatefulSetStatus(ctx)
@@ -166,7 +183,9 @@ func (s *DataPlaneSim) sweep(ctx context.Context) {
 		s.tickDeployments(ctx)
 		s.tickStatefulSets(ctx)
 	}
-	s.tickPVCs(ctx)
+	if !s.opts.ManualPodsAndClaims {
+		s.tickPVCs(ctx)
+	}
 }
 
 // createPod creates a pod on a workload's behalf and records it as born this

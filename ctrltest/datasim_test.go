@@ -9,6 +9,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -83,4 +84,65 @@ func TestDataPlaneSimPreservesForeignPodConditions(t *testing.T) {
 		"the sim's patch deleted a condition it does not own: %+v",
 		got.Status.Conditions,
 	)
+}
+
+// TestDataPlaneSimManualPodsAndClaimsLeavesThemAlone pins the option's
+// promise: with ManualPodsAndClaims a sweep writes no pod status and binds no
+// claim, while garbage collection in the same sweep still runs. The control
+// half sweeps the same objects without the option and sees both written, so
+// the first half is not passing because the sweep never reached them.
+func TestDataPlaneSimManualPodsAndClaimsLeavesThemAlone(t *testing.T) {
+	for _, manual := range []bool{true, false} {
+		c := assert.NewAborting(t)
+		scheme := runtime.NewScheme()
+		c.NoError(clientgoscheme.AddToScheme(scheme), "add to scheme")
+
+		owner := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: "gone", Namespace: "ns", UID: "u-gone"},
+		}
+		pod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: "ns"},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "c", Image: "i"}}},
+		}
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: "claim", Namespace: "ns"},
+		}
+		dependent := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+			Name: "dep", Namespace: "ns",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "v1", Kind: "ConfigMap", Name: owner.Name, UID: owner.UID,
+			}},
+		}}
+		cl := fake.NewClientBuilder().
+			WithScheme(scheme).
+			WithObjects(pod, pvc, dependent).
+			WithStatusSubresource(&corev1.Pod{}, &corev1.PersistentVolumeClaim{}).
+			Build()
+		sim := NewDataPlaneSimWithOptions(cl, time.Hour, DataPlaneSimOptions{
+			GarbageCollection:   true,
+			ManualPodsAndClaims: manual,
+			WatchedKinds:        []client.ObjectList{&corev1.SecretList{}},
+			RESTMapper:          gcMapper(),
+		})
+		sim.sweep(context.Background())
+
+		gotPod := &corev1.Pod{}
+		c.NoError(cl.Get(t.Context(), client.ObjectKeyFromObject(pod), gotPod), "get pod")
+		gotPVC := &corev1.PersistentVolumeClaim{}
+		c.NoError(cl.Get(t.Context(), client.ObjectKeyFromObject(pvc), gotPVC), "get claim")
+		err := cl.Get(t.Context(), client.ObjectKeyFromObject(dependent), &corev1.Secret{})
+		c.True(apierrors.IsNotFound(err), "manual=%v: garbage collection still deletes the "+
+			"dependent of a gone owner, got %v", manual, err)
+		if manual {
+			c.Eq(corev1.PodPhase(""), gotPod.Status.Phase, "a manual pod gets no status")
+			c.Eq(
+				corev1.PersistentVolumeClaimPhase(""),
+				gotPVC.Status.Phase,
+				"a manual claim stays unbound",
+			)
+		} else {
+			c.Eq(corev1.PodRunning, gotPod.Status.Phase, "control: the sweep reports the pod")
+			c.Eq(corev1.ClaimBound, gotPVC.Status.Phase, "control: the sweep binds the claim")
+		}
+	}
 }

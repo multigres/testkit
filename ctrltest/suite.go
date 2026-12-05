@@ -76,6 +76,12 @@ type Options struct {
 	// WatchedKinds is a kind the harness never lists.
 	SimGarbageCollection bool
 
+	// SimManualPodsAndClaims makes the data plane simulator write no pod
+	// status and bind no claim, leaving both to the test: see
+	// DataPlaneSimOptions.ManualPodsAndClaims. Off by default. Ignored when
+	// SimInterval is not positive.
+	SimManualPodsAndClaims bool
+
 	// Managers is one entry per operator under test, started in order.
 	//
 	// A slice rather than a map so that start order is the order written
@@ -401,9 +407,10 @@ func Boot(opts Options) (*Suite, func() error, error) {
 	// a clean shutdown.
 	if opts.SimInterval > 0 {
 		s.sim = NewDataPlaneSimWithOptions(s.Client, opts.SimInterval, DataPlaneSimOptions{
-			Workloads:         opts.SimWorkloads,
-			GarbageCollection: opts.SimGarbageCollection,
-			WatchedKinds:      opts.WatchedKinds,
+			Workloads:           opts.SimWorkloads,
+			GarbageCollection:   opts.SimGarbageCollection,
+			ManualPodsAndClaims: opts.SimManualPodsAndClaims,
+			WatchedKinds:        opts.WatchedKinds,
 			// The dynamic RESTMapper client.New builds against the live
 			// apiserver when none is supplied, so scope resolution for an
 			// owner reference works for a CRD registered after Boot, not just
