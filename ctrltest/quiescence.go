@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 // quiescenceSlice is how long one pass waits on the event stream before coming
@@ -140,8 +141,8 @@ func topCounts(counts map[string]int, limit int) []string {
 }
 
 // Unconverged returns one line per (controller, request key) in ns whose most
-// recent reconcile pass ended in an error, or nil if every key's last pass
-// succeeded.
+// recent reconcile pass ended in an error other than a reconcile.TerminalError,
+// or nil if every key's last pass succeeded or ended terminally.
 //
 // Unconverged is deliberately a level check rather than a rate one. A
 // controller that fails every pass is retried with exponential backoff, so
@@ -189,7 +190,13 @@ func (s *Suite) Unconverged(ns string) []string {
 
 	var out []string
 	for g, r := range last {
-		if r.Err == nil {
+		// A terminal error is the controller's statement that it will not try
+		// again until something it watches changes: controller-runtime does
+		// not requeue it, by backoff or otherwise. A namespace whose last
+		// word on a key is one is as settled as it will get, and reporting it
+		// as still trying would fail every test of a controller that stops on
+		// purpose at a state it cannot act on.
+		if r.Err == nil || errors.Is(r.Err, reconcile.TerminalError(nil)) {
 			continue
 		}
 		out = append(out, fmt.Sprintf("%s %s: %v", g.controller, g.key, r.Err))

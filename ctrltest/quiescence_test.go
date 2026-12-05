@@ -367,3 +367,46 @@ func writeLoop(interval time.Duration, write func(i int)) (stop func()) {
 		wg.Wait()
 	}
 }
+
+// TestQuiescenceTreatsATerminalErrorAsConverged pins that a pass ending in
+// reconcile.TerminalError is the controller's last word, not a wedge:
+// controller-runtime does not requeue it, so nothing is still trying. A plain
+// error from the same key, by contrast, is reported, which is what shows the
+// terminal case is excused on purpose and not missed.
+func TestQuiescenceTreatsATerminalErrorAsConverged(t *testing.T) {
+	c := assert.NewCollecting(t)
+
+	ns := shared.Namespace(t)
+	key := client.ObjectKey{Namespace: ns, Name: "stopped-shard"}
+
+	var terminal atomic.Bool
+	stub := &stubReconciler{
+		fn: func(context.Context, reconcile.Request) (reconcile.Result, error) {
+			if terminal.Load() {
+				return reconcile.Result{}, reconcile.TerminalError(errors.New("template is gone"))
+			}
+			return reconcile.Result{}, errors.New("conflict: the object has been modified")
+		},
+	}
+	wrapped := shared.Reconciles.Wrap("quiescence-terminal", stub)
+	req := reconcile.Request{NamespacedName: key}
+
+	if _, err := wrapped.Reconcile(t.Context(), req); err == nil {
+		t.Fatal("the first pass must error, or the terminal pass below proves nothing")
+	}
+	c.Require().Len(shared.Unconverged(ns), 1, "Unconverged after a plain error")
+
+	terminal.Store(true)
+	if _, err := wrapped.Reconcile(t.Context(), req); err == nil {
+		t.Fatal("the terminal pass must return its error")
+	}
+	if got := shared.Unconverged(ns); got != nil {
+		t.Errorf("Unconverged after a terminal error = %v, want nil: controller-runtime "+
+			"does not requeue a terminal error, so the key is not still trying", got)
+	}
+
+	c.NoError(
+		shared.TryQuiescent(t, ns, time.Second, 15*time.Second),
+		"a namespace whose controllers last ended terminally is quiescent:\n",
+	)
+}
