@@ -3,6 +3,7 @@
 package modelcheck
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"runtime"
@@ -37,9 +38,10 @@ type stateGraph struct {
 	goal    [][]bool // per recoverable, the goal evaluated once at discovery
 
 	// Edges in CSR form: node i owns edgeTo[edgeStart[i]:edgeStart[i+1]].
-	edgeStart []uint32
-	edgeLabel []int32
-	edgeTo    []int32
+	edgeStart   []uint32
+	edgeLabel   []int32
+	edgeTo      []int32
+	edgeOrdinal []uint16
 
 	labels []label
 	// roots[i] is the index in System.initial of node i, for the first
@@ -60,6 +62,10 @@ type stateGraph struct {
 // edges and violations are the same for any worker count.
 func (sys *System[S]) Explore(opts Options) Result[S] {
 	allowed := sys.resolveRecoverables()
+	cycleAllowed := make([]map[string]bool, len(sys.acyclics))
+	for i, a := range sys.acyclics {
+		cycleAllowed[i] = sys.resolveActors("Acyclic", a.name, a.actors)
+	}
 	maxStates := opts.MaxStates
 	if maxStates == 0 {
 		maxStates = defaultMaxStates
@@ -73,11 +79,20 @@ func (sys *System[S]) Explore(opts Options) Result[S] {
 		sys:       sys,
 		maxStates: maxStates,
 		workers:   workers,
-		g:         &stateGraph{edgeStart: []uint32{0}, goal: make([][]bool, len(sys.recoverables))},
-		index:     newKeyIndex(opts.ExactKeys),
-		labelIDs:  map[label]int32{},
-		bufs:      make([][]byte, workers),
-		invViol:   make([]*invViolation, len(sys.invariants)),
+		g: &stateGraph{
+			edgeStart: []uint32{0},
+			goal:      make([][]bool, len(sys.recoverables)),
+		},
+		index:         newKeyIndex(opts.ExactKeys),
+		labelIDs:      map[label]int32{},
+		bufs:          make([][]byte, workers),
+		invViol:       make([]*invViolation, len(sys.invariants)),
+		reachWitness:  make([]int32, len(sys.reachables)),
+		stopViolation: opts.StopOnViolation,
+		stopProperty:  opts.StopOnProperty,
+	}
+	for i := range e.reachWitness {
+		e.reachWitness[i] = -1
 	}
 	for _, a := range sys.actors {
 		e.names = append(e.names, a.Name())
@@ -89,6 +104,7 @@ func (sys *System[S]) Explore(opts Options) Result[S] {
 		Edges:     len(e.g.edgeTo),
 		Truncated: e.truncated,
 		Coverage:  map[string]int{},
+		Witnesses: map[string][]Step[S]{},
 	}
 	for id, n := range e.labelCount {
 		l := e.g.labels[id]
@@ -122,6 +138,30 @@ func (sys *System[S]) Explore(opts Options) Result[S] {
 			res.Violations = append(res.Violations, *v)
 		}
 	}
+	for i, r := range sys.reachables {
+		if e.reachWitness[i] >= 0 {
+			res.Witnesses[r.name] = rp.confirm(
+				rp.trace(e.reachWitness[i]),
+				r.goal,
+				r.name,
+				"no longer satisfies goal",
+			)
+		} else if !e.truncated {
+			res.Violations = append(
+				res.Violations,
+				Violation[S]{
+					Property: r.name,
+					Kind:     "reachable",
+					Err:      errors.New("no reachable state satisfies goal"),
+				},
+			)
+		}
+	}
+	for i, a := range sys.acyclics {
+		if v := findCycle(e.g, e.names, rp, a.name, cycleAllowed[i]); v != nil {
+			res.Violations = append(res.Violations, *v)
+		}
+	}
 	return res
 }
 
@@ -131,16 +171,19 @@ type invViolation struct {
 }
 
 type explorer[S State[S]] struct {
-	sys       *System[S]
-	maxStates int
-	workers   int
-	names     []string
-	g         *stateGraph
-	index     *keyIndex
-	labelIDs  map[label]int32
-	bufs      [][]byte // per-worker scratch for hashing keys
-	truncated bool
-	invViol   []*invViolation
+	sys           *System[S]
+	maxStates     int
+	workers       int
+	names         []string
+	g             *stateGraph
+	index         *keyIndex
+	labelIDs      map[label]int32
+	bufs          [][]byte // per-worker scratch for hashing keys
+	truncated     bool
+	invViol       []*invViolation
+	reachWitness  []int32
+	stopViolation bool
+	stopProperty  string
 	// labelCount counts every move yielded under a label, including moves to
 	// states already seen or refused by MaxStates, as coverage does.
 	labelCount []int
@@ -183,6 +226,10 @@ func (e *explorer[S]) run(maxDepth int) {
 
 	levelStart := 0
 	for depth := 0; len(cur) > 0; depth++ {
+		if e.stopped() {
+			e.finishFrontier(levelStart)
+			return
+		}
 		var next []S
 		if maxDepth > 0 && depth >= maxDepth {
 			for range cur {
@@ -194,12 +241,19 @@ func (e *explorer[S]) run(maxDepth int) {
 			return
 		}
 		chunk := max(1, e.workers*chunkNodesPerWorker)
+		if e.stopViolation || e.stopProperty != "" {
+			chunk = 1
+		}
 		for lo := 0; lo < len(cur); lo += chunk {
 			hi := min(lo+chunk, len(cur))
 			next = e.expandChunk(cur[lo:hi], levelStart+lo, next)
 			// Release the expanded states now rather than at the end of the
 			// level: they are the bulk of the live heap.
 			clear(cur[lo:hi])
+			if e.stopped() {
+				e.finishFrontier(levelStart + hi)
+				return
+			}
 		}
 		levelStart += len(cur)
 		cur = next
@@ -287,6 +341,7 @@ func (e *explorer[S]) merge(from int, succs []succ[S], next *[]S) {
 		}
 		g.edgeLabel = append(g.edgeLabel, id)
 		g.edgeTo = append(g.edgeTo, to)
+		g.edgeOrdinal = append(g.edgeOrdinal, e.seenN[id])
 	}
 }
 
@@ -334,6 +389,10 @@ func (e *explorer[S]) evaluate(states []S, base int) {
 	for i := range goals {
 		goals[i] = make([]bool, len(states))
 	}
+	witnesses := make([][]bool, len(sys.reachables))
+	for i := range witnesses {
+		witnesses[i] = make([]bool, len(states))
+	}
 	errs := make([]error, len(states)*len(live))
 	parallelFor(e.workers, len(states), func(_, j int) {
 		for k, i := range live {
@@ -342,11 +401,21 @@ func (e *explorer[S]) evaluate(states []S, base int) {
 		for i, r := range sys.recoverables {
 			goals[i][j] = r.goal(states[j])
 		}
+		for i, r := range sys.reachables {
+			if e.reachWitness[i] < 0 {
+				witnesses[i][j] = r.goal(states[j])
+			}
+		}
 	})
 	for i := range goals {
 		e.g.goal[i] = append(e.g.goal[i], goals[i]...)
 	}
 	for j := range states {
+		for i := range witnesses {
+			if witnesses[i][j] && e.reachWitness[i] < 0 {
+				e.reachWitness[i] = index32(base + j)
+			}
+		}
 		for k, i := range live {
 			if err := errs[j*len(live)+k]; err != nil && e.invViol[i] == nil {
 				e.invViol[i] = &invViolation{node: index32(base + j), err: err}
@@ -360,23 +429,50 @@ func (e *explorer[S]) evaluate(states []S, base int) {
 func (sys *System[S]) resolveRecoverables() []map[string]bool {
 	sets := make([]map[string]bool, len(sys.recoverables))
 	for i, r := range sys.recoverables {
-		set := map[string]bool{}
-		if len(r.actors) == 0 {
-			for name := range sys.names {
-				set[name] = true
-			}
-		}
-		for _, name := range r.actors {
-			if !sys.names[name] {
-				panic(
-					fmt.Sprintf("modelcheck: Recoverable %q names unknown actor %q", r.name, name),
-				)
-			}
-			set[name] = true
-		}
+		set := sys.resolveActors("Recoverable", r.name, r.actors)
 		sets[i] = set
 	}
 	return sets
+}
+
+func (sys *System[S]) resolveActors(kind, property string, actors []string) map[string]bool {
+	set := map[string]bool{}
+	if len(actors) == 0 {
+		for name := range sys.names {
+			set[name] = true
+		}
+	}
+	for _, name := range actors {
+		if !sys.names[name] {
+			panic(fmt.Sprintf("modelcheck: %s %q names unknown actor %q", kind, property, name))
+		}
+		set[name] = true
+	}
+	return set
+}
+
+func (e *explorer[S]) stopped() bool {
+	for i, v := range e.invViol {
+		if v != nil &&
+			(e.stopViolation || e.sys.invariants[i].name == e.stopProperty && e.stopProperty != "") {
+			return true
+		}
+	}
+	for i, found := range e.reachWitness {
+		if found >= 0 && e.stopProperty != "" && e.sys.reachables[i].name == e.stopProperty {
+			return true
+		}
+	}
+	return false
+}
+
+// Mark all discovered but unexpanded nodes unknown and complete the CSR.
+func (e *explorer[S]) finishFrontier(first int) {
+	for i := first; i < len(e.g.parent); i++ {
+		e.g.unknown[i] = true
+		e.g.edgeStart = append(e.g.edgeStart, offset32(len(e.g.edgeTo)))
+		e.truncated = true
+	}
 }
 
 // findTrap returns the shallowest explored state from which the goal cannot be
