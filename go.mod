@@ -2,6 +2,8 @@ module github.com/multigres/testkit
 
 go 1.27.0
 
+toolchain go1.27.5
+
 require (
 	github.com/google/go-cmp v0.7.0
 	go.etcd.io/etcd/api/v3 v3.7.4
