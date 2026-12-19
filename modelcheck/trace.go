@@ -14,6 +14,9 @@ import (
 func FormatViolation[S State[S]](v Violation[S]) string {
 	var b strings.Builder
 	reason := "no path to goal"
+	if v.Kind == "acyclic" {
+		reason = "cycle"
+	}
 	if v.Err != nil {
 		reason = v.Err.Error()
 	}
@@ -25,6 +28,12 @@ func FormatViolation[S State[S]](v Violation[S]) string {
 			fmt.Fprintf(&b, "  %d. initial\n", i)
 		} else {
 			fmt.Fprintf(&b, "  %d. %s: %s\n", i, step.Actor, step.Move)
+		}
+		if v.Kind == "acyclic" && i == v.CycleStart {
+			b.WriteString("     cycle starts here\n")
+		}
+		if v.Kind == "acyclic" && i == len(v.Trace)-1 {
+			b.WriteString("     loops to cycle start\n")
 		}
 		cur := strings.Split(step.State.Key(), "\n")
 		for j := 0; j < max(len(prev), len(cur)); j++ {
