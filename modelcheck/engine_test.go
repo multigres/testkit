@@ -562,6 +562,56 @@ func TestReplayMismatchRepeatedReplays(t *testing.T) {
 	}
 }
 
+type fanout struct {
+	width int
+	limit int
+}
+
+func (fanout) Name() string { return "fanout" }
+func (f fanout) Moves(c counter) iter.Seq2[string, counter] {
+	return func(yield func(string, counter) bool) {
+		if c.n >= f.limit {
+			return
+		}
+		c.n++
+		for range f.width {
+			if !yield("add", c) {
+				return
+			}
+		}
+	}
+}
+
+func BenchmarkExploreMemory(b *testing.B) {
+	const states = 32 * 1024
+	for _, acyclic := range []bool{false, true} {
+		name := "invariants"
+		if acyclic {
+			name = "acyclic"
+		}
+		b.Run(name, func(b *testing.B) {
+			sys := New(counter{}).
+				Actor(fanout{width: 32, limit: states - 1}).
+				Invariant("valid", func(counter) error { return nil })
+			if acyclic {
+				sys.Acyclic("no cycles")
+			}
+			res := sys.Explore(Options{Workers: 1})
+			if res.States != states || res.Edges != 32*(states-1) || res.Truncated {
+				b.Fatalf(
+					"result = %d states, %d edges, truncated = %v",
+					res.States, res.Edges, res.Truncated,
+				)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				sys.Explore(Options{Workers: 1})
+			}
+		})
+	}
+}
+
 func TestFirstDiff(t *testing.T) {
 	for _, tc := range []struct {
 		name, a, b, want string

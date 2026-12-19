@@ -51,6 +51,16 @@ type invariant[S any] struct {
 	ok   func(S) error
 }
 
+type reachable[S any] struct {
+	name string
+	goal func(S) bool
+}
+
+type acyclic struct {
+	name   string
+	actors []string
+}
+
 type recoverable[S any] struct {
 	name   string
 	goal   func(S) bool
@@ -59,17 +69,22 @@ type recoverable[S any] struct {
 
 // System is a model under construction: initial states, actors and
 // properties. Build one with New and the chained methods, then Explore it.
+// Call New once for each variant: a copied System value shares its registered
+// actors and properties with the original, so the copies are not independent.
 type System[S State[S]] struct {
 	initial      []S
 	actors       []Actor[S]
 	names        map[string]bool
+	propNames    map[string]bool
 	invariants   []invariant[S]
 	recoverables []recoverable[S]
+	reachables   []reachable[S]
+	acyclics     []acyclic
 }
 
 // New starts a system from one or more initial states.
 func New[S State[S]](initial ...S) *System[S] {
-	return &System[S]{initial: initial, names: map[string]bool{}}
+	return &System[S]{initial: initial, names: map[string]bool{}, propNames: map[string]bool{}}
 }
 
 // Actor registers a. Registering two actors with the same name panics.
@@ -115,8 +130,10 @@ func (at attached[S, C]) Moves(s S) iter.Seq2[string, S] {
 // Invariant requires ok to return nil in every reachable state. Only the
 // shallowest violating state is reported. ok is pure and may run on several
 // goroutines at once (see State); return an error rather than calling
-// t.FailNow, which would end an exploration worker.
+// t.FailNow, which would end an exploration worker. Registering a property
+// with the same name as any other property panics.
 func (sys *System[S]) Invariant(name string, ok func(S) error) *System[S] {
+	sys.registerProperty(name)
 	sys.invariants = append(sys.invariants, invariant[S]{name: name, ok: ok})
 	return sys
 }
@@ -127,8 +144,10 @@ func (sys *System[S]) Invariant(name string, ok func(S) error) *System[S] {
 // naming only the actors that are expected to do the recovering checks that the
 // system does not depend on anything else going right. Explore panics if a
 // named actor is not registered. goal is pure and may run on several
-// goroutines at once (see State); it must not call t.FailNow.
+// goroutines at once (see State); it must not call t.FailNow. Registering a
+// property with the same name as any other property panics.
 func (sys *System[S]) Recoverable(name string, goal func(S) bool, actors ...string) *System[S] {
+	sys.registerProperty(name)
 	sys.recoverables = append(
 		sys.recoverables,
 		recoverable[S]{name: name, goal: goal, actors: actors},
@@ -136,10 +155,45 @@ func (sys *System[S]) Recoverable(name string, goal func(S) bool, actors ...stri
 	return sys
 }
 
+// Reachable requires at least one reachable state to satisfy goal. Like
+// invariants, goal must be pure and safe for concurrent calls. Registering a
+// property with the same name as any other property panics.
+func (sys *System[S]) Reachable(name string, goal func(S) bool) *System[S] {
+	sys.registerProperty(name)
+	sys.reachables = append(sys.reachables, reachable[S]{name, goal})
+	return sys
+}
+
+// Acyclic requires the graph of moves by the named actors to contain no cycle.
+// With no actors named all actors count. Explore panics for unknown actors.
+// Registering a property with the same name as any other property panics.
+func (sys *System[S]) Acyclic(name string, actors ...string) *System[S] {
+	sys.registerProperty(name)
+	sys.acyclics = append(sys.acyclics, acyclic{name, actors})
+	return sys
+}
+
+func (sys *System[S]) registerProperty(name string) {
+	if sys.propNames[name] {
+		panic(fmt.Sprintf("modelcheck: duplicate property %q", name))
+	}
+	sys.propNames[name] = true
+}
+
 // Options bounds an exploration.
 type Options struct {
 	MaxStates int // 0 means 1_000_000
 	MaxDepth  int // 0 means unbounded
+
+	// StopOnViolation stops after an invariant violation is discovered.
+	StopOnViolation bool
+	// StopOnProperty stops after the named invariant fails or reachable goal holds.
+	StopOnProperty string
+	// With either stop option set, states are expanded one at a time, so the
+	// run stops right after the state whose successors trigger the stop and
+	// the partial result is the same for every Workers value. Workers then
+	// only spreads the property checks on the new states each expansion
+	// finds; the expansions themselves run one after another.
 
 	// Workers is how many goroutines expand states concurrently. 0 means
 	// runtime.GOMAXPROCS(0). Results are identical for every value; 1 runs
@@ -166,19 +220,37 @@ type Step[S any] struct {
 
 // Violation is a failed property with the evidence for it.
 type Violation[S any] struct {
-	Property string
-	Kind     string    // "invariant" or "recoverable"
-	Err      error     // the invariant's error; nil for recoverable
-	Trace    []Step[S] // shortest path from an initial state; Trace[0] has empty Actor and Move
-	Exits    []Step[S] // recoverable only: every move available in the trap state
+	Property   string
+	Kind       string    // "invariant", "recoverable", "reachable", or "acyclic"
+	Err        error     // invariant or reachable failure
+	Trace      []Step[S] // path from an initial state; Trace[0] has empty Actor and Move
+	CycleStart int       // acyclic only: index of the first step in the cycle
+	Exits      []Step[S] // recoverable only: every move available in the trap state
 }
 
 // Result summarises an exploration.
 type Result[S any] struct {
 	States, Edges int
-	Truncated     bool           // MaxStates or MaxDepth stopped exploration
-	Violations    []Violation[S] // invariants in registration order, then recoverables
-	Coverage      map[string]int // "actor/verb" -> times the move was taken; verb is the move name up to its first space
+	Truncated     bool                 // exploration stopped with an unknown frontier
+	Violations    []Violation[S]       // invariants, recoverables, reachables, then acyclic properties
+	Witnesses     map[string][]Step[S] // shortest trace to each reachable goal that was found
+	Coverage      map[string]int       // "actor/verb" -> times the move was taken; verb is the move name up to its first space
+}
+
+// Violation returns the violation of the named property, if any.
+func (res Result[S]) Violation(property string) (Violation[S], bool) {
+	for _, v := range res.Violations {
+		if v.Property == property {
+			return v, true
+		}
+	}
+	return Violation[S]{}, false
+}
+
+// Witness returns a shortest trace to the named reachable goal, if found.
+func (res Result[S]) Witness(property string) ([]Step[S], bool) {
+	trace, ok := res.Witnesses[property]
+	return trace, ok
 }
 
 // Check explores the system and reports every violation through t.Errorf as a
