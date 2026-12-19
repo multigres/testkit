@@ -9,8 +9,10 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // counterKeys lists the n of each step of a trace.
@@ -562,6 +564,47 @@ func TestReplayMismatchRepeatedReplays(t *testing.T) {
 	}
 }
 
+// branchingBad yields several violations in one expansion, in discovery order.
+type branchingBad struct{}
+
+func (branchingBad) Name() string { return "branch" }
+func (branchingBad) Moves(c counter) iter.Seq2[string, counter] {
+	return func(yield func(string, counter) bool) {
+		if c.n != 0 {
+			return
+		}
+		for i, move := range []string{"first", "second", "third"} {
+			if !yield(move, counter{n: i + 1}) {
+				return
+			}
+		}
+	}
+}
+
+func TestBatchedInvariantReportsFirstViolation(t *testing.T) {
+	for _, workers := range []int{1, 4} {
+		t.Run(fmt.Sprint(workers), func(t *testing.T) {
+			res := New(counter{}).Actor(branchingBad{}).
+				Invariant("good", func(c counter) error {
+					if c.n != 0 {
+						return fmt.Errorf("bad %d", c.n)
+					}
+					return nil
+				}).Explore(Options{Workers: workers})
+			if len(res.Violations) != 1 {
+				t.Fatalf("violations = %v, want one", res.Violations)
+			}
+			v := res.Violations[0]
+			if v.Err == nil || v.Err.Error() != "bad 1" {
+				t.Errorf("error = %v, want bad 1", v.Err)
+			}
+			if len(v.Trace) != 2 || v.Trace[1].State.n != 1 || v.Trace[1].Move != "first" {
+				t.Errorf("trace = %+v, want root then first -> 1", v.Trace)
+			}
+		})
+	}
+}
+
 func TestFirstDiff(t *testing.T) {
 	for _, tc := range []struct {
 		name, a, b, want string
@@ -577,6 +620,83 @@ func TestFirstDiff(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := firstDiff(tc.a, tc.b); got != tc.want {
 				t.Errorf("firstDiff(%q, %q) = %q, want %q", tc.a, tc.b, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestKeyIndexDistinguishesHighHashBits(t *testing.T) {
+	hashes := []hash128{{lo: 0xdeadbeef, hi: 1}, {lo: 0xdeadbeef, hi: 2}}
+	ix := newKeyIndex(false)
+	for i, h := range hashes {
+		ix.insert(int32(i), h, "", hashes)
+	}
+	for _, tc := range []struct {
+		hash hash128
+		want int32
+		ok   bool
+	}{
+		{hashes[0], 0, true},
+		{hashes[1], 1, true},
+		{hash128{lo: 0xdeadbeef, hi: 3}, 0, false},
+	} {
+		if got, ok := ix.lookup(tc.hash, "", hashes); got != tc.want || ok != tc.ok {
+			t.Errorf("lookup(%+v) = %d, %v; want %d, %v", tc.hash, got, ok, tc.want, tc.ok)
+		}
+	}
+}
+
+func TestParallelForWorkerOwnership(t *testing.T) {
+	const workers, n = 4, 200
+	var entered atomic.Int64
+	var invalid, duplicate atomic.Bool
+	var inUse [workers]atomic.Bool
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseAll := func() {
+		releaseOnce.Do(func() { close(release) })
+	}
+	timer := time.AfterFunc(time.Second, releaseAll)
+	defer timer.Stop()
+	parallelFor(workers, n, func(w, _ int) {
+		if w < 0 || w >= workers {
+			invalid.Store(true)
+		} else if !inUse[w].CompareAndSwap(false, true) {
+			duplicate.Store(true)
+		} else {
+			defer inUse[w].Store(false)
+		}
+		// Overlap the initial callbacks, but let implementations that start
+		// fewer goroutines proceed when the timer expires.
+		if entered.Add(1) == workers {
+			releaseAll()
+		}
+		<-release
+	})
+	if invalid.Load() || duplicate.Load() {
+		t.Errorf("invalid worker = %v, simultaneous reuse = %v", invalid.Load(), duplicate.Load())
+	}
+}
+
+func TestParallelForSmallInputs(t *testing.T) {
+	for _, tc := range []struct{ workers, n int }{{4, 0}, {4, 1}, {1, 8}, {4, 2}} {
+		t.Run(fmt.Sprintf("workers=%d/n=%d", tc.workers, tc.n), func(t *testing.T) {
+			var counts [8]atomic.Int32
+			var invalid atomic.Bool
+			parallelFor(tc.workers, tc.n, func(w, i int) {
+				if w < 0 || w >= tc.workers || i < 0 || i >= tc.n {
+					invalid.Store(true)
+					return
+				}
+				counts[i].Add(1)
+			})
+			if invalid.Load() {
+				t.Error("callback received an out-of-range worker or item")
+			}
+			for i := range tc.n {
+				if got := counts[i].Load(); got != 1 {
+					t.Errorf("item %d called %d times, want once", i, got)
+				}
 			}
 		})
 	}
